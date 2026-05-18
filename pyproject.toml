@@ -1,0 +1,22 @@
+[project]
+name = "chessy"
+version = "0.1.0"
+description = "Local chess game prototype with a Python bitboard engine and image assets."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+chessy = "chess_engine.play:main"
+chessy-gui = "chess_engine.ui.web_app:main"
+chessy-tk = "chess_engine.ui.tk_app:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

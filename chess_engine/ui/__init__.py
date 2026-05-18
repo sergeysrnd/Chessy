@@ -1,0 +1,2 @@
+"""UI adapters for Chessy."""
+
