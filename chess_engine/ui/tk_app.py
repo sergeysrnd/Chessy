@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import queue
 import shutil
 import subprocess
-import queue
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
@@ -62,6 +63,7 @@ class ChessTkApp(tk.Tk):
         self.resizable(False, False)
 
         self.human_color = human_color
+        self.board_orientation = human_color
         self.depth = depth
         self.fen = fen
         self.square_size = 75
@@ -77,6 +79,9 @@ class ChessTkApp(tk.Tk):
         self.thinking = False
         self.sound_enabled = tk.BooleanVar(value=True)
         self.engine_queue: queue.Queue[tuple[str, str | Exception | None, str]] = queue.Queue()
+        self.clock_seconds: dict[Color, float] = {Color.WHITE: 600.0, Color.BLACK: 600.0}
+        self.clock_side: Color | None = None
+        self.last_clock_tick = time.monotonic()
 
         self.light_square = "#f0d9b5"
         self.dark_square = "#b58863"
@@ -90,7 +95,10 @@ class ChessTkApp(tk.Tk):
 
         self._build_layout()
         self._draw_board()
+        self._update_move_history()
         self._update_status()
+        self._sync_clock_side()
+        self.after(250, self._tick_clocks)
         self.after(100, self._maybe_engine_turn)
 
     def _default_piece_style(self) -> str:
@@ -115,54 +123,111 @@ class ChessTkApp(tk.Tk):
     def _build_layout(self) -> None:
         outer = ttk.Frame(self, padding=10)
         outer.grid(row=0, column=0)
+        outer.columnconfigure(0, weight=0)
+        outer.columnconfigure(1, weight=1)
+        outer.rowconfigure(0, weight=1)
+
+        board_column = ttk.Frame(outer)
+        board_column.grid(row=0, column=0, sticky="nsew")
+
+        self.top_player_var = tk.StringVar(value="Engine")
+        self.bottom_player_var = tk.StringVar(value="You")
+        self.top_clock_var = tk.StringVar(value="10:00")
+        self.bottom_clock_var = tk.StringVar(value="10:00")
+
+        top_bar = ttk.Frame(board_column, padding=(0, 0, 0, 6))
+        top_bar.grid(row=0, column=0, sticky="we")
+        top_bar.columnconfigure(0, weight=1)
+        ttk.Label(top_bar, textvariable=self.top_player_var, font=("TkDefaultFont", 10, "bold")).grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Label(top_bar, textvariable=self.top_clock_var, font=("TkFixedFont", 12, "bold")).grid(
+            row=0, column=1, sticky="e"
+        )
 
         self.canvas = tk.Canvas(
-            outer,
+            board_column,
             width=self.square_size * 8,
             height=self.square_size * 8,
             highlightthickness=1,
             highlightbackground="#2f2f2f",
         )
-        self.canvas.grid(row=0, column=0, columnspan=4)
+        self.canvas.grid(row=1, column=0)
         self.canvas.bind("<Button-1>", self._on_board_click)
 
+        bottom_bar = ttk.Frame(board_column, padding=(0, 6, 0, 0))
+        bottom_bar.grid(row=2, column=0, sticky="we")
+        bottom_bar.columnconfigure(0, weight=1)
+        ttk.Label(bottom_bar, textvariable=self.bottom_player_var, font=("TkDefaultFont", 10, "bold")).grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Label(bottom_bar, textvariable=self.bottom_clock_var, font=("TkFixedFont", 12, "bold")).grid(
+            row=0, column=1, sticky="e"
+        )
+
+        side = ttk.Frame(outer, padding=(12, 0, 0, 0), width=300)
+        side.grid(row=0, column=1, sticky="nsew")
+        side.grid_propagate(False)
+        side.columnconfigure(0, weight=1)
+        side.rowconfigure(5, weight=1)
+
+        ttk.Label(side, text="Chessy", font=("TkDefaultFont", 16, "bold")).grid(row=0, column=0, sticky="w")
+
         self.status_var = tk.StringVar()
-        ttk.Label(outer, textvariable=self.status_var, width=58).grid(
-            row=1, column=0, columnspan=4, sticky="we", pady=(8, 4)
+        ttk.Label(side, textvariable=self.status_var, wraplength=280).grid(
+            row=1, column=0, sticky="we", pady=(4, 10)
         )
 
-        ttk.Button(outer, text="New Game", command=self._new_game).grid(row=2, column=0, sticky="we")
-        ttk.Button(outer, text="Flip", command=self._flip_board).grid(row=2, column=1, sticky="we")
-        ttk.Button(outer, text="FEN", command=self._show_fen).grid(row=2, column=2, sticky="we")
-        ttk.Button(outer, text="Quit", command=self.destroy).grid(row=2, column=3, sticky="we")
+        buttons = ttk.Frame(side)
+        buttons.grid(row=2, column=0, sticky="we")
+        for col in range(4):
+            buttons.columnconfigure(col, weight=1)
+        ttk.Button(buttons, text="New", command=self._new_game).grid(row=0, column=0, sticky="we")
+        ttk.Button(buttons, text="Flip", command=self._flip_board).grid(row=0, column=1, sticky="we")
+        ttk.Button(buttons, text="FEN", command=self._show_fen).grid(row=0, column=2, sticky="we")
+        ttk.Button(buttons, text="Quit", command=self.destroy).grid(row=0, column=3, sticky="we")
 
-        ttk.Checkbutton(outer, text="Sound", variable=self.sound_enabled).grid(
-            row=4, column=0, sticky="w", pady=(8, 0)
-        )
+        themes = ttk.Frame(side)
+        themes.grid(row=3, column=0, sticky="we", pady=(10, 0))
+        themes.columnconfigure(1, weight=1)
 
-        ttk.Label(outer, text="Board").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        ttk.Label(themes, text="Board").grid(row=0, column=0, sticky="w")
         self.board_var = tk.StringVar(value=self.board_style)
         board_select = ttk.Combobox(
-            outer,
+            themes,
             textvariable=self.board_var,
             values=self.board_styles,
             state="readonly",
-            width=18,
+            width=22,
         )
-        board_select.grid(row=3, column=1, sticky="we", pady=(8, 0))
+        board_select.grid(row=0, column=1, sticky="we", padx=(8, 0))
         board_select.bind("<<ComboboxSelected>>", self._on_board_style_changed)
 
-        ttk.Label(outer, text="Pieces").grid(row=3, column=2, sticky="w", pady=(8, 0))
+        ttk.Label(themes, text="Pieces").grid(row=1, column=0, sticky="w", pady=(6, 0))
         self.piece_var = tk.StringVar(value=self.piece_style)
         piece_select = ttk.Combobox(
-            outer,
+            themes,
             textvariable=self.piece_var,
             values=self.piece_styles,
             state="readonly",
-            width=18,
+            width=22,
         )
-        piece_select.grid(row=3, column=3, sticky="we", pady=(8, 0))
+        piece_select.grid(row=1, column=1, sticky="we", padx=(8, 0), pady=(6, 0))
         piece_select.bind("<<ComboboxSelected>>", self._on_piece_style_changed)
+
+        ttk.Checkbutton(side, text="Sound", variable=self.sound_enabled).grid(
+            row=4, column=0, sticky="w", pady=(8, 8)
+        )
+
+        history_frame = ttk.LabelFrame(side, text="Move history", padding=6)
+        history_frame.grid(row=5, column=0, sticky="nsew")
+        history_frame.columnconfigure(0, weight=1)
+        history_frame.rowconfigure(0, weight=1)
+        self.move_history = tk.Listbox(history_frame, height=20, activestyle="none")
+        self.move_history.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(history_frame, orient="vertical", command=self.move_history.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.move_history.configure(yscrollcommand=scrollbar.set)
 
     def _load_piece_images(self, style: str) -> dict[Piece, tk.PhotoImage]:
         style_dir = PROJECT_ROOT / "res" / "pieces" / style
@@ -190,7 +255,7 @@ class ChessTkApp(tk.Tk):
         return None
 
     def _display_to_square(self, col: int, row: int) -> int:
-        if self.human_color == Color.WHITE:
+        if self.board_orientation == Color.WHITE:
             file = col
             rank = 7 - row
         else:
@@ -201,7 +266,7 @@ class ChessTkApp(tk.Tk):
     def _square_to_display(self, square: int) -> tuple[int, int]:
         file = square % 8
         rank = square // 8
-        if self.human_color == Color.WHITE:
+        if self.board_orientation == Color.WHITE:
             return file, 7 - rank
         return 7 - file, rank
 
@@ -246,8 +311,8 @@ class ChessTkApp(tk.Tk):
 
     def _draw_coordinates(self) -> None:
         for idx in range(8):
-            file_label = chr(ord("a") + (idx if self.human_color == Color.WHITE else 7 - idx))
-            rank_label = str(8 - idx if self.human_color == Color.WHITE else idx + 1)
+            file_label = chr(ord("a") + (idx if self.board_orientation == Color.WHITE else 7 - idx))
+            rank_label = str(8 - idx if self.board_orientation == Color.WHITE else idx + 1)
             self.canvas.create_text(
                 idx * self.square_size + self.square_size - 8,
                 self.square_size * 8 - 8,
@@ -321,7 +386,9 @@ class ChessTkApp(tk.Tk):
         self.selected_square = None
         self.legal_targets = {}
         self._draw_board()
+        self._update_move_history()
         self._update_status()
+        self._sync_clock_side()
         self.after(100, self._maybe_engine_turn)
 
     def _choose_promotion(self, moves: list[Move]) -> Move | None:
@@ -425,7 +492,9 @@ class ChessTkApp(tk.Tk):
             for event in self._position_sound_events():
                 self._play_sound(event)
         self._draw_board()
+        self._update_move_history()
         self._update_status()
+        self._sync_clock_side()
 
     def _sound_for_move(self, move: Move) -> str:
         if move.flag == MoveFlag.EN_PASSANT or self.game.board.pieces[move.to_sq] != Piece.NONE:
@@ -439,6 +508,58 @@ class ChessTkApp(tk.Tk):
         if self.game.board.is_in_check(self.game.side_to_move):
             return ["check"]
         return []
+
+    def _update_move_history(self) -> None:
+        self.move_history.delete(0, tk.END)
+        moves = [move.to_uci() for move in self.game.moves]
+        if not moves:
+            self.move_history.insert(tk.END, "No moves yet.")
+            return
+
+        for index in range(0, len(moves), 2):
+            move_no = index // 2 + 1
+            white_move = moves[index]
+            black_move = moves[index + 1] if index + 1 < len(moves) else ""
+            self.move_history.insert(tk.END, f"{move_no:>2}. {white_move:<6} {black_move}")
+        self.move_history.see(tk.END)
+
+    def _format_clock(self, seconds: float) -> str:
+        safe_seconds = max(0, int(seconds + 0.999))
+        minutes, remainder = divmod(safe_seconds, 60)
+        return f"{minutes}:{remainder:02d}"
+
+    def _update_player_bars(self) -> None:
+        bottom_color = self.board_orientation
+        top_color = Color.BLACK if bottom_color == Color.WHITE else Color.WHITE
+        self.top_player_var.set(self._player_label(top_color))
+        self.bottom_player_var.set(self._player_label(bottom_color))
+        self.top_clock_var.set(self._format_clock(self.clock_seconds[top_color]))
+        self.bottom_clock_var.set(self._format_clock(self.clock_seconds[bottom_color]))
+
+    def _player_label(self, color: Color) -> str:
+        color_name = "White" if color == Color.WHITE else "Black"
+        role = "You" if color == self.human_color else "Engine"
+        active = " •" if color == self.clock_side else ""
+        return f"{role} ({color_name}){active}"
+
+    def _sync_clock_side(self) -> None:
+        result = self.game.result()
+        self.clock_side = self.game.side_to_move if result.status == GameStatus.ACTIVE else None
+        self.last_clock_tick = time.monotonic()
+        self._update_player_bars()
+
+    def _tick_clocks(self) -> None:
+        now = time.monotonic()
+        if self.clock_side is not None:
+            elapsed = now - self.last_clock_tick
+            self.clock_seconds[self.clock_side] = max(0.0, self.clock_seconds[self.clock_side] - elapsed)
+        self.last_clock_tick = now
+        self._update_player_bars()
+        self.after(250, self._tick_clocks)
+
+    def _reset_clocks(self) -> None:
+        self.clock_seconds = {Color.WHITE: 600.0, Color.BLACK: 600.0}
+        self._sync_clock_side()
 
     def _play_sound(self, name: str) -> None:
         if not self.sound_enabled.get():
@@ -499,6 +620,7 @@ class ChessTkApp(tk.Tk):
     def _update_status(self, override: str | None = None) -> None:
         if override is not None:
             self.status_var.set(override)
+            self._update_player_bars()
             return
 
         result = self.game.result()
@@ -511,6 +633,7 @@ class ChessTkApp(tk.Tk):
             side = "White" if self.game.side_to_move == Color.WHITE else "Black"
             suffix = "your move" if self.game.side_to_move == self.human_color else "engine to move"
             self.status_var.set(f"{side} to move - {suffix}")
+        self._update_player_bars()
 
     def _new_game(self) -> None:
         if self.last_move_fade_job is not None:
@@ -522,13 +645,20 @@ class ChessTkApp(tk.Tk):
         self.last_move = None
         self.last_move_opacity = 0.0
         self.thinking = False
+        self._reset_clocks()
         self._draw_board()
+        self._update_move_history()
         self._update_status()
         self.after(100, self._maybe_engine_turn)
 
     def _flip_board(self) -> None:
-        self.human_color = Color.BLACK if self.human_color == Color.WHITE else Color.WHITE
-        self._new_game()
+        self.board_orientation = (
+            Color.BLACK if self.board_orientation == Color.WHITE else Color.WHITE
+        )
+        self.selected_square = None
+        self.legal_targets = {}
+        self._draw_board()
+        self._update_status()
 
     def _show_fen(self) -> None:
         self.clipboard_clear()
